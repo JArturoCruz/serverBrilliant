@@ -91,6 +91,47 @@ la exposición pública.
 
 ## Multijugador
 
+### ELO
+
+Cada cuenta comienza con 1200. Al terminar una partida, el servidor calcula
+todos los duelos por pares con los ratings y números de partidas que cada
+jugador tenía al comenzar a jugar. Los ganadores comparten el primer puesto;
+los demás se ordenan por puntos y los abandonos empatan en el último puesto.
+Las salas cerradas durante la configuración no cuentan.
+
+El cambio es K por la diferencia entre las sumas real y esperada, dividida
+entre el número de rivales; el rating final se redondea a un decimal. K es 40
+durante las primeras 20 partidas y después es 32 por defecto. Se puede ajustar
+el valor posterior entre 24 y 32 con `ELO_ESTABLISHED_K`. Cada jugador usa su
+propio K: los cambios no tienen por qué sumar cero si los K son distintos.
+Incluso con K iguales, el redondeo puede introducir diferencias de 0,1.
+
+Los ratings y el número de partidas se conservan en SQLite; la liquidación es
+atómica y no se repite al consultar el resultado. Si alguien abandona y juega
+otra partida antes de que termine la anterior, cada partida usa la instantánea
+de su inicio y aplica su cambio al rating vigente al finalizar. Los resultados
+de partidas en curso siguen perdiéndose si se reinicia el servidor.
+Si se elimina una cuenta durante la partida, se conserva su resultado en los
+duelos de los demás, pero no se guarda un rating para la cuenta eliminada.
+
+El Salón de la Fama muestra las diez cuentas clasificadas más altas y el puesto
+del usuario autenticado. Se ordena por ELO sin redondear, partidas jugadas,
+primera vez que alcanzó ese ELO y, finalmente, por ID. Todos los puestos son
+únicos. Solo aparecen cuentas con al menos una partida y actividad registrada
+en los últimos 90 días. La actividad se registra al consultar una sesión o
+usar la API multijugador, con actualizaciones como máximo una vez por minuto;
+volver a usar el servicio reactiva al jugador. Las cuentas eliminadas se
+excluyen. No existe un bloqueo global de cuentas; los bloqueos temporales de
+sala no afectan al ranking.
+
+Las versiones anteriores no registraban fechas de actividad ni de primer
+logro. Al migrar, se considera que sus jugadores clasificados estaban activos
+y habían alcanzado sus ratings conocidos en la fecha de migración, salvo el
+rating inicial de 1200, cuya fecha es la creación de la cuenta. Para los
+empates históricos sin fecha se utiliza el ID. A partir de entonces se conservan las
+primeras fechas registradas, aunque un jugador vuelva a un rating anterior.
+La ventana permite consultar y actualizar manualmente la clasificación.
+
 Las rutas `/api/multiplayer` requieren el token Bearer de una sesión válida.
 El lobby publica nombres y presencia solo a usuarios autenticados. Las salas
 usan códigos aleatorios de seis caracteres, admiten de 2 a 6 jugadores y solo

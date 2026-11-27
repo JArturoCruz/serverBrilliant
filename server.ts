@@ -8,6 +8,7 @@ import express from "express";
 import helmet from "helmet";
 import { toNodeHandler } from "better-auth/node";
 import { auth, database, initializeDatabase } from "./auth.js";
+import { RatingStore } from "./elo.js";
 import {
   MultiplayerError,
   MultiplayerService,
@@ -45,8 +46,16 @@ const tracedAuthPaths = new Set([
   "/api/auth/sign-out",
   "/api/auth/delete-user",
 ]);
-const multiplayerService = new MultiplayerService();
-const multiplayerSweep = setInterval(() => multiplayerService.sweep(), 5_000);
+const establishedK = Number(process.env.ELO_ESTABLISHED_K ?? "32");
+const ratings = new RatingStore(database, establishedK);
+const multiplayerService = new MultiplayerService(Date.now, undefined, ratings);
+const multiplayerSweep = setInterval(() => {
+  try {
+    multiplayerService.sweep();
+  } catch (error) {
+    console.error("No se pudo actualizar el estado multijugador:", error);
+  }
+}, 5_000);
 multiplayerSweep.unref();
 
 app.use(helmet());
@@ -105,6 +114,17 @@ app.get("/health", (request, response) => {
   response.json({ status: "ok", service: "brilliant" });
 });
 
+app.use("/api/auth/get-session", async (request, _response, next) => {
+  const authorization = request.get("authorization");
+  if (authorization) {
+    const headers = new Headers();
+    headers.set("authorization", authorization);
+    const session = await auth.api.getSession({ headers });
+    if (session) ratings.touchActivity(session.user.id);
+  }
+  next();
+});
+
 // Better Auth debe recibir sus solicitudes antes de otros manejadores de body.
 app.all("/api/auth/*splat", toNodeHandler(auth));
 app.use(express.json({ limit: "16kb" }));
@@ -124,6 +144,7 @@ async function authenticatedUser(
   if (!session) {
     throw new MultiplayerError("UNAUTHORIZED", "Tu sesión expiró. Inicia sesión nuevamente.", 401);
   }
+  ratings.touchActivity(session.user.id);
   return { id: session.user.id, name: session.user.name };
 }
 
@@ -144,6 +165,11 @@ function requestPosition(value: unknown): { row: number; column: number } {
 
 multiplayer.get("/lobby", async (request, response) => {
   response.json(multiplayerService.listLobby(await authenticatedUser(request)));
+});
+
+multiplayer.get("/ranking", async (request, response) => {
+  const user = await authenticatedUser(request);
+  response.json(ratings.ranking(user.id));
 });
 
 multiplayer.post("/rooms", async (request, response) => {
@@ -329,6 +355,7 @@ app.use((
 });
 
 await initializeDatabase();
+ratings.initialize();
 
 const server = app.listen(port, "0.0.0.0", () => {
   console.info(`Brilliant Auth Server escuchando en el puerto ${port}.`);

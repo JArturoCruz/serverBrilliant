@@ -1,4 +1,5 @@
 import { randomInt, randomUUID } from "node:crypto";
+import type { EloPlayer, EloResult, Rating, RatingStore } from "./elo.js";
 
 export interface MultiplayerUser {
   id: string;
@@ -43,6 +44,7 @@ interface BoardRules {
 }
 
 interface Room {
+  matchId: string;
   code: string;
   mapId: number;
   hostId: string;
@@ -64,6 +66,10 @@ interface Room {
   kickCounts: Map<string, number>;
   blockedPlayers: Set<string>;
   removedPlayers: Map<string, string>;
+  ratingPlayers: Array<{ id: string; rating: Rating }>;
+  ratingResults: EloResult[];
+  ratingPositions: Map<string, number>;
+  pendingFinish: { winners: string[]; reason: string } | null;
 }
 
 interface ClosedRoom {
@@ -88,6 +94,9 @@ export interface RoomSnapshot {
     lobbyReady: boolean;
     playedThisRound: boolean;
     noLegalMove: boolean;
+    elo: number | null;
+    eloChange: number | null;
+    position: number | null;
     board: Board | null;
   }>;
   board: Board;
@@ -104,7 +113,7 @@ export interface RoomSnapshot {
 }
 
 export interface LobbySnapshot {
-  activePlayers: Array<{ id: string; name: string }>;
+  activePlayers: Array<{ id: string; name: string; elo: number | null }>;
   rooms: Array<{
     code: string;
     mapId: number;
@@ -212,6 +221,7 @@ export class MultiplayerService {
   constructor(
     private readonly now: () => number = Date.now,
     private readonly randomValue: (max: number) => number = randomInt,
+    private readonly ratings?: RatingStore,
   ) {}
 
   listLobby(user: MultiplayerUser): LobbySnapshot {
@@ -220,7 +230,7 @@ export class MultiplayerService {
     return {
       activePlayers: [...this.knownPlayers.entries()]
         .filter(([, player]) => this.now() - player.lastSeenAt <= PRESENCE_STALE_MS)
-        .map(([id, player]) => ({ id, name: player.name }))
+        .map(([id, player]) => ({ id, name: player.name, elo: this.ratings?.get(id).rating ?? null }))
         .sort((left, right) => left.name.localeCompare(right.name)),
       rooms: [...this.rooms.values()]
         .filter((room) => room.phase === "waiting")
@@ -258,6 +268,7 @@ export class MultiplayerService {
 
     const code = this.createCode();
     const room: Room = {
+      matchId: randomUUID(),
       code,
       mapId,
       hostId: user.id,
@@ -279,6 +290,10 @@ export class MultiplayerService {
       kickCounts: new Map(),
       blockedPlayers: new Set(),
       removedPlayers: new Map(),
+      ratingPlayers: [],
+      ratingResults: [],
+      ratingPositions: new Map(),
+      pendingFinish: null,
     };
     this.rooms.set(code, room);
     this.roomByPlayer.set(user.id, code);
@@ -464,8 +479,7 @@ export class MultiplayerService {
     this.addEvent(room, `${player.name} configuró su tablero.`);
 
     if (room.players.filter((entry) => !entry.forfeited).every((entry) => entry.ready)) {
-      room.phase = "playing";
-      this.startNextRound(room);
+      this.beginPlaying(room);
     }
     return this.snapshot(room, user.id);
   }
@@ -630,6 +644,9 @@ export class MultiplayerService {
 
   sweep(at = this.now()): void {
     for (const [code, room] of this.rooms) {
+      if (room.pendingFinish) {
+        this.finish(room, room.pendingFinish.winners, room.pendingFinish.reason);
+      }
       if (room.phase === "finished" && room.finishedAt !== null && at - room.finishedAt > ROOM_RETENTION_MS) {
         this.closeRoom(room, "La sala finalizó.");
         continue;
@@ -671,8 +688,7 @@ export class MultiplayerService {
             "La sala se cerró porque ya no hay suficientes jugadores.",
           );
         } else if (remaining.every((player) => player.ready)) {
-          room.phase = "playing";
-          this.startNextRound(room);
+          this.beginPlaying(room);
         }
       }
       if (room.phase === "playing" && room.nextAutoRoundAt !== null && at >= room.nextAutoRoundAt) {
@@ -695,6 +711,14 @@ export class MultiplayerService {
       if (recent.length === 0) this.createAttempts.delete(id);
       else this.createAttempts.set(id, recent);
     }
+  }
+
+  private beginPlaying(room: Room): void {
+    room.ratingPlayers = room.players
+      .filter((player) => !player.forfeited)
+      .map((player) => ({ id: player.id, rating: this.ratings?.get(player.id) ?? { rating: 1200, games: 0 } }));
+    room.phase = "playing";
+    this.startNextRound(room);
   }
 
   private startNextRound(room: Room): void {
@@ -866,6 +890,25 @@ export class MultiplayerService {
   }
 
   private finish(room: Room, winners: string[], reason: string): void {
+    room.pendingFinish = { winners: [...winners], reason };
+    if (this.ratings) {
+      const participants = room.ratingPlayers.map((entry) => {
+        const player = this.requireMember(room, entry.id);
+        return { ...entry, player };
+      });
+      const order = (player: Player): number => player.forfeited ? 2 : winners.includes(player.id) ? 0 : 1;
+      const positions: EloPlayer[] = participants.map(({ id, rating, player }) => ({
+        id,
+        ...rating,
+        position: 1 + participants.filter(({ player: other }) =>
+          order(other) < order(player) ||
+          (order(player) === 1 && order(other) === 1 && other.score > player.score),
+        ).length,
+      }));
+      room.ratingResults = this.ratings.finish(room.matchId, positions);
+      room.ratingPositions = new Map(positions.map((entry) => [entry.id, entry.position]));
+    }
+    room.pendingFinish = null;
     room.phase = "finished";
     room.finishedAt = this.now();
     room.dice = null;
@@ -1028,6 +1071,11 @@ export class MultiplayerService {
         lobbyReady: player.lobbyReady,
         playedThisRound: player.playedThisRound,
         noLegalMove: player.noLegalMove,
+        elo: room.phase === "finished"
+          ? room.ratingResults.find((result) => result.id === player.id)?.rating ?? null
+          : this.ratings?.get(player.id).rating ?? null,
+        eloChange: room.ratingResults.find((result) => result.id === player.id)?.change ?? null,
+        position: room.ratingPositions.get(player.id) ?? null,
         board: room.phase === "playing" || room.phase === "finished"
           ? player.board.map((row) => [...row])
           : null,

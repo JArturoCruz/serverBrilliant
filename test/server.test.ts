@@ -185,6 +185,10 @@ for (const legacy of [false, true]) test(
     }
     const session = await request("/api/auth/get-session", "GET", undefined, hostToken);
     assert.equal(session.status, 200);
+    assert.equal((await request("/api/multiplayer/ranking", "GET")).status, 401);
+    const emptyRanking = await request("/api/multiplayer/ranking", "GET", undefined, hostToken);
+    assert.equal(emptyRanking.status, 200);
+    assert.deepEqual(await emptyRanking.json(), { top: [], currentPlayer: null });
     const room = await request("/api/multiplayer/rooms", "POST", { mapId: 1 }, hostToken);
     assert.equal(room.status, 201, await room.clone().text());
     const { code } = await room.json() as { code: string };
@@ -210,6 +214,46 @@ for (const legacy of [false, true]) test(
     assert.equal((await request(removePath, "POST", { playerId: guestId, block: true }, hostToken)).status, 409);
     const lobby = await request("/api/multiplayer/lobby", "GET", undefined, guestToken);
     assert.equal(lobby.status, 200);
+    const initialLobby = await lobby.json() as { activePlayers: Array<{ elo: number }> };
+    assert.ok(initialLobby.activePlayers.every((player) => player.elo === 1200));
+    const setupPath = `/api/multiplayer/rooms/${code}/setup`;
+    assert.equal((await request(setupPath, "POST", { values: [1, 2, 3, 4, 5, 6] }, hostToken)).status, 200);
+    assert.equal((await request(setupPath, "POST", { values: [1, 2, 3, 4, 5, 6] }, guestToken)).status, 200);
+    const leave = await request(`/api/multiplayer/rooms/${code}/leave`, "POST", {}, guestToken);
+    assert.equal(leave.status, 200, await leave.clone().text());
+    const result = await leave.json() as { room: { phase: string; players: Array<{ isHost: boolean; elo: number; eloChange: number }> } };
+    assert.equal(result.room.phase, "finished");
+    assert.deepEqual(result.room.players.map((player) => [player.elo, player.eloChange]), [[1220, 20], [1180, -20]]);
+    const lobbyAfter = await request("/api/multiplayer/lobby", "GET", undefined, hostToken);
+    const updatedLobby = await lobbyAfter.json() as { activePlayers: Array<{ name: string; elo: number }> };
+    assert.equal(updatedLobby.activePlayers.find((player) => player.name === "Host Player")?.elo, 1220);
+    const rankingResponse = await request("/api/multiplayer/ranking", "GET", undefined, hostToken);
+    assert.equal(rankingResponse.status, 200);
+    const ranking = await rankingResponse.json() as { top: Array<{ name: string; position: number; rating: number }>; currentPlayer: { name: string; position: number } };
+    assert.deepEqual(ranking.top.map((entry) => [entry.name, entry.position, entry.rating]), [
+      ["Host Player", 1, 1220], ["Guest Player", 2, 1180],
+    ]);
+    assert.equal(ranking.currentPlayer.name, "Host Player");
+    assert.equal(ranking.currentPlayer.position, 1);
+    const activityDb = new DatabaseSync(join(directory, "auth.sqlite"));
+    try {
+      activityDb.exec("UPDATE ranking_activity SET last_active_at = 0");
+    } finally {
+      activityDb.close();
+    }
+    assert.equal((await request("/api/auth/get-session", "GET", undefined, guestToken)).status, 200);
+    const reactivatedRanking = await request("/api/multiplayer/ranking", "GET", undefined, guestToken);
+    const reactivated = await reactivatedRanking.json() as { top: Array<{ name: string }> };
+    assert.deepEqual(reactivated.top.map((entry) => entry.name), ["Guest Player"]);
+    const persistedDb = new DatabaseSync(join(directory, "auth.sqlite"));
+    try {
+      assert.deepEqual(
+        persistedDb.prepare("SELECT rating, games FROM player_rating ORDER BY rating DESC").all().map((row) => [row.rating, row.games]),
+        [[1220, 1], [1180, 1]],
+      );
+    } finally {
+      persistedDb.close();
+    }
     const blocked = await fetch(`${base}/health`, { headers: { origin: "http://untrusted.example" } });
     assert.equal(blocked.headers.get("access-control-allow-origin"), null);
   } finally {
