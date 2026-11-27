@@ -31,6 +31,7 @@ interface RoomEvent {
   playerId?: string;
   region?: string;
   round?: number;
+  points?: number;
 }
 
 interface BoardRules {
@@ -52,7 +53,8 @@ interface Room {
   round: number;
   revision: number;
   regionCounters: Record<string, number>;
-  regionLastClaimRound: Record<string, number>;
+  pendingCompletions: Array<{ playerId: string; region: string }>;
+  roundSettled: boolean;
   winners: string[];
   finishReason: string | null;
   events: RoomEvent[];
@@ -97,6 +99,8 @@ export interface RoomSnapshot {
   finishReason: string | null;
   events: RoomEvent[];
   regionCounters: Record<string, number>;
+  roundSettled: boolean;
+  nextRoundAt: number | null;
 }
 
 export interface LobbySnapshot {
@@ -113,13 +117,16 @@ export interface LobbySnapshot {
 const DISCONNECT_GRACE_MS = 60_000;
 const PRESENCE_STALE_MS = 6_000;
 const ROOM_RETENTION_MS = 10 * 60_000;
+const ROUND_REVEAL_MIN_MS = 5_000;
+const NOTICE_DURATION_MS = 5_000;
+const POLL_GRACE_MS = 2_000;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const EMPTY_BOARD = () =>
   Array.from({ length: 7 }, () => Array<number | null>(7).fill(null));
 
 const MAPS: Record<number, BoardRules> = {
   1: {
-    rows: ["ygbpppy", "ggbbppg", "grrbpgg", "grqyhhh", "grqqssc", "rrqsscc", "yqqsscy"],
+    rows: ["ygbpppy", "ggbbpph", "grrbphh", "grqyhhh", "grqqssc", "rrqsscc", "yqqsscy"],
     regionTypes: { y: "yellow", g: "green", h: "green", b: "blue", c: "blue", p: "purple", q: "purple", r: "red", s: "red" },
     regionNames: { y: "amarilla", g: "verde1", h: "verde2", b: "azul1", c: "azul2", p: "morada1", q: "morada2", r: "roja1", s: "roja2" },
     points: { y: [8, 6, 4], g: [4, 3, 2], h: [4, 3, 2], b: [7, 5, 3], c: [7, 5, 3], p: [6, 4, 2], q: [6, 4, 2], r: [6, 4, 2], s: [6, 4, 2] },
@@ -261,7 +268,8 @@ export class MultiplayerService {
       round: 0,
       revision: 1,
       regionCounters: {},
-      regionLastClaimRound: {},
+      pendingCompletions: [],
+      roundSettled: false,
       winners: [],
       finishReason: null,
       events: [],
@@ -523,7 +531,6 @@ export class MultiplayerService {
 
     player.board[destination.row][destination.column] = destinationValue;
     player.playedThisRound = true;
-    let pointsEarned = 0;
     for (let row = 0; row < 7; row++) {
       for (let column = 0; column < 7; column++) {
         const region = MAPS[room.mapId].rows[row][column];
@@ -535,31 +542,14 @@ export class MultiplayerService {
         );
         if (isComplete) {
           player.completedRegions.add(region);
-          const regionName = MAPS[room.mapId].regionNames[region];
-          let position = room.regionCounters[regionName] ?? 0;
-          const sharedThisRound =
-            room.regionLastClaimRound[regionName] === room.round;
-          if (!sharedThisRound) {
-            position++;
-            room.regionCounters[regionName] = position;
-            room.regionLastClaimRound[regionName] = room.round;
-          }
-          const points = pointsForRegion(room.mapId, region, position);
-          player.score += points;
-          pointsEarned += points;
-          this.addEvent(
-            room,
-            `${user.name} completó ${regionName}: recompensa ${position}${sharedThisRound ? " compartida en esta ronda" : ""} (${points} puntos).`,
-            undefined,
-            { playerId: user.id, region: regionName, round: room.round },
-          );
+          room.pendingCompletions.push({ playerId: player.id, region });
         }
       }
     }
     room.revision++;
     this.addEvent(
       room,
-      `${user.name} colocó un ${destinationValue}${pointsEarned > 0 ? ` y obtuvo ${pointsEarned} puntos` : ""}.`,
+      `${user.name} colocó un ${destinationValue}.`,
       input.commandId,
     );
 
@@ -686,7 +676,7 @@ export class MultiplayerService {
         }
       }
       if (room.phase === "playing" && room.nextAutoRoundAt !== null && at >= room.nextAutoRoundAt) {
-        this.advanceRoundWhenComplete(room);
+        this.startNextRound(room);
       }
     }
     for (const [code, room] of this.closedRooms) {
@@ -710,6 +700,7 @@ export class MultiplayerService {
   private startNextRound(room: Room): void {
     if (room.phase !== "playing") return;
     room.nextAutoRoundAt = null;
+    room.roundSettled = false;
     const players = room.players.filter((player) => !player.forfeited);
     if (players.length === 0) {
       this.finish(room, players.map((player) => player.id), "forfeit");
@@ -756,14 +747,18 @@ export class MultiplayerService {
   private advanceRoundWhenComplete(room: Room): void {
     const players = room.players.filter((player) => !player.forfeited);
     if (players.length === 0) {
+      this.settleRound(room);
       this.finish(room, [], "forfeit");
       return;
     }
     if (players.length === 1) {
+      this.settleRound(room);
       this.finish(room, [players[0].id], "last_player");
       return;
     }
+    if (room.roundSettled) return;
     if (!this.allPlayersCompletedRound(room)) return;
+    const completions = this.settleRound(room);
     const winners = room.players.filter(
       (player) =>
         !player.forfeited &&
@@ -773,7 +768,45 @@ export class MultiplayerService {
       this.finish(room, winners.map((player) => player.id), "score");
       return;
     }
-    this.startNextRound(room);
+    const maxRivalNotices = Math.max(0, ...players.map((player) =>
+      completions.filter((completion) => completion.playerId !== player.id).length,
+    ));
+    room.roundSettled = true;
+    room.nextAutoRoundAt = this.now() + Math.max(
+      ROUND_REVEAL_MIN_MS,
+      POLL_GRACE_MS + maxRivalNotices * NOTICE_DURATION_MS,
+      POLL_GRACE_MS + completions.length * 2_000,
+    );
+    room.revision++;
+  }
+
+  private settleRound(room: Room): Array<{ playerId: string; region: string }> {
+    const completions = room.pendingCompletions.splice(0);
+    const byRegion = new Map<string, Array<{ playerId: string; region: string }>>();
+    for (const completion of completions) {
+      const group = byRegion.get(completion.region) ?? [];
+      group.push(completion);
+      byRegion.set(completion.region, group);
+    }
+    for (const [region, group] of byRegion) {
+      const regionName = MAPS[room.mapId].regionNames[region];
+      const position = (room.regionCounters[regionName] ?? 0) + 1;
+      room.regionCounters[regionName] = position;
+      const points = pointsForRegion(room.mapId, region, position);
+      const nextPoints = pointsForRegion(room.mapId, region, position + 1);
+      for (const completion of group) {
+        const player = this.requireMember(room, completion.playerId);
+        player.score += points;
+        this.addEvent(
+          room,
+          `${player.name} completó ${regionName}: recompensa ${position}${group.length > 1 ? " compartida en esta ronda" : ""} (${points} puntos). ` +
+            (nextPoints > 0 ? `En rondas posteriores quedan hasta ${nextPoints} puntos.` : "Ya no quedan recompensas para rondas posteriores."),
+          undefined,
+          { playerId: player.id, region: regionName, round: room.round, points },
+        );
+      }
+    }
+    return completions;
   }
 
   private hasLegalMove(room: Room, player: Player, dice = room.dice!): boolean {
@@ -965,10 +998,14 @@ export class MultiplayerService {
     room: Room,
     message: string,
     id: string = randomUUID(),
-    completion?: { playerId: string; region: string; round: number },
+    completion?: { playerId: string; region: string; round: number; points: number },
   ): void {
     room.events.push({ id, message, createdAt: new Date(this.now()).toISOString(), ...completion });
-    if (room.events.length > 30) room.events.splice(0, room.events.length - 30);
+    const ordinaryEvents = room.events.filter((event) => event.region === undefined);
+    if (ordinaryEvents.length > 30) {
+      const oldest = room.events.findIndex((event) => event.region === undefined);
+      room.events.splice(oldest, 1);
+    }
   }
 
   private snapshot(room: Room, playerId: string): RoomSnapshot {
@@ -1004,6 +1041,8 @@ export class MultiplayerService {
       finishReason: room.finishReason,
       events: room.events.map((event) => ({ ...event })),
       regionCounters: { ...room.regionCounters },
+      roundSettled: room.roundSettled,
+      nextRoundAt: room.roundSettled ? room.nextAutoRoundAt : null,
     };
   }
 }

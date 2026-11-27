@@ -123,14 +123,18 @@ function performMap4RoundAction(
   move: (typeof map4BluePath)[number] | null,
 ): RoomSnapshot {
   const room = service.getRoom(user, code);
-  if (move === null) return service.skipRound(user, code, room.round);
-  return service.playMove(user, code, {
+  const updated = move === null ? service.skipRound(user, code, room.round) : service.playMove(user, code, {
     round: room.round,
     anchorDieIndex: 0,
     anchor: move.anchor,
     destination: move.destination,
     commandId: `00000000-0000-4000-8000-${String(++commandSequence).padStart(12, "0")}`,
   });
+  if (updated.roundSettled && updated.nextRoundAt !== null) {
+    service.sweep(updated.nextRoundAt);
+    return service.getRoom(user, code);
+  }
+  return updated;
 }
 
 test("uses the requested score thresholds for rooms of two through six players", () => {
@@ -154,6 +158,10 @@ test("waits and rolls another round when both dice are unusable but other rolls 
       if (!room.players.find((player) => player.id === user.id)!.playedThisRound) {
         room = makeFirstValidMove(service, user, room);
       }
+    }
+    if (room.roundSettled) {
+      now += 20_000;
+      room = service.getRoom(users[0], waiting.code);
     }
   }
   assert.equal(room.phase, "playing");
@@ -224,6 +232,66 @@ test("keeps multiplayer region scoring aligned with all four board maps", () => 
   expectCode(() => pointsForRegion(1, "y", 0), "INVALID_SCORE_POSITION");
 });
 
+test("map 1 scores each green region only after all six of its cells are filled", () => {
+  let dieIndex = 0;
+  const service = new MultiplayerService(
+    Date.now,
+    (max) => max === 6 ? (dieIndex++ === 0 ? 3 : 0) : 0,
+  );
+  const room = service.createRoom(users[0], 1);
+  service.joinRoom(users[1], room.code);
+  startAndConfigure(service, users[0], room.code, users.slice(0, 2), 1);
+
+  const right = [
+    [[3, 4], [3, 5]],
+    [[3, 5], [3, 6]],
+    [[3, 6], [2, 6]],
+    [[2, 6], [2, 5]],
+    [[2, 6], [1, 6]],
+  ];
+  const left = [
+    [[0, 2], [0, 1]],
+    [[0, 1], [1, 1]],
+    [[1, 1], [1, 0]],
+    [[1, 0], [2, 0]],
+    [[2, 0], [3, 0]],
+    [[3, 0], [4, 0]],
+  ];
+  const play = (user: MultiplayerUser, move: number[][] | undefined): RoomSnapshot => {
+    const current = service.getRoom(user, room.code);
+    if (!move) return service.skipRound(user, room.code, current.round);
+    return service.playMove(user, room.code, {
+      round: current.round,
+      anchorDieIndex: 0,
+      anchor: { row: move[0][0], column: move[0][1] },
+      destination: { row: move[1][0], column: move[1][1] },
+      commandId: `00000000-0000-4000-8000-${String(++commandSequence).padStart(12, "0")}`,
+    });
+  };
+  for (let round = 0; round < 7; round++) {
+    const beforeSettlement = play(users[0], right[round]);
+    if (round === 4) assert.equal(beforeSettlement.regionCounters.verde2, undefined);
+    const settled = play(users[1], left[round - 1]);
+    if (round < 4) {
+      assert.equal(settled.regionCounters.verde2, undefined);
+      assert.equal(settled.events.some((event) => event.region === "verde2"), false);
+      assert.equal(settled.players[0].score, 0);
+    } else {
+      assert.equal(settled.regionCounters.verde2, 1);
+      assert.equal(settled.players[0].score, 4);
+    }
+    if (round < 6) {
+      assert.equal(settled.regionCounters.verde1, undefined);
+      assert.equal(settled.players[1].score, 0);
+    } else {
+      assert.equal(settled.regionCounters.verde1, 1);
+      assert.equal(settled.players[1].score, 4);
+    }
+    assert.equal(settled.roundSettled, true);
+    service.sweep(settled.nextRoundAt!);
+  }
+});
+
 test("shares the first region reward among players who complete it in the same round", () => {
   const players = users.slice(0, 4);
   const { service, code } = createMap4ScoringRoom(players);
@@ -242,6 +310,86 @@ test("shares the first region reward among players who complete it in the same r
     [8, 8, 8, 8],
   );
   assert.ok(room.players.every((player) => !player.playedThisRound));
+});
+
+test("awards and announces zones only after everyone finishes the round", () => {
+  let time = 0;
+  let codeValue = 0;
+  const service = new MultiplayerService(
+    () => time,
+    (max) => (max === 6 ? 0 : codeValue++ % max),
+  );
+  const players = users.slice(0, 3);
+  const waiting = service.createRoom(players[0], 4);
+  service.joinRoom(players[1], waiting.code);
+  service.joinRoom(players[2], waiting.code);
+  startAndConfigure(service, players[0], waiting.code, players, 4);
+  for (const move of map4BluePath.slice(0, 3)) {
+    for (const player of players) performMap4RoundAction(service, player, waiting.code, move);
+  }
+  const move = map4BluePath[3];
+  const submit = (player: MultiplayerUser) => service.playMove(player, waiting.code, {
+    round: 4,
+    anchorDieIndex: 0,
+    anchor: move.anchor,
+    destination: move.destination,
+    commandId: `00000000-0000-4000-8000-${String(++commandSequence).padStart(12, "0")}`,
+  });
+  let state = submit(players[0]);
+  assert.equal(state.players[0].score, 0);
+  assert.equal(state.regionCounters.azul1, undefined);
+  assert.equal(state.events.filter((event) => event.region === "azul1").length, 0);
+  state = submit(players[1]);
+  assert.deepEqual(state.players.map((player) => player.score), [0, 0, 0]);
+  assert.equal(state.roundSettled, false);
+  state = service.skipRound(players[2], waiting.code, 4);
+  assert.equal(state.round, 4);
+  assert.equal(state.roundSettled, true);
+  assert.deepEqual(state.players.map((player) => player.score), [8, 8, 0]);
+  assert.equal(state.regionCounters.azul1, 1);
+  assert.deepEqual(state.events.filter((event) => event.region === "azul1").map((event) => event.points), [8, 8]);
+  assert.ok(state.nextRoundAt! >= time + 12_000);
+  expectCode(() => service.skipRound(players[0], waiting.code, 4), "ROUND_ALREADY_COMPLETED");
+  time = state.nextRoundAt! - 1;
+  assert.equal(service.getRoom(players[0], waiting.code).round, 4);
+  time++;
+  state = service.getRoom(players[0], waiting.code);
+  assert.equal(state.round, 5);
+  assert.equal(state.roundSettled, false);
+});
+
+test("preserves a completed move if its player leaves before settlement", () => {
+  const players = users.slice(0, 3);
+  const { service, code } = createMap4ScoringRoom(players);
+  for (const move of map4BluePath.slice(0, 3)) {
+    for (const player of players) performMap4RoundAction(service, player, code, move);
+  }
+  const first = performMap4RoundAction(service, players[0], code, map4BluePath[3]);
+  assert.equal(first.players[0].score, 0);
+  const afterLeave = service.leaveRoom(players[0], code).room!;
+  assert.equal(afterLeave.players[0].score, 0);
+  assert.equal(afterLeave.regionCounters.azul1, undefined);
+  service.skipRound(players[1], code, afterLeave.round);
+  const settled = service.skipRound(players[2], code, afterLeave.round);
+  assert.equal(settled.roundSettled, true);
+  assert.equal(settled.players[0].score, 8);
+  assert.equal(settled.players[0].forfeited, true);
+  assert.equal(settled.regionCounters.azul1, 1);
+});
+
+test("settles pending zones before awarding an immediate last-player victory", () => {
+  const players = users.slice(0, 2);
+  const { service, code } = createMap4ScoringRoom(players);
+  for (const move of map4BluePath.slice(0, 3)) {
+    for (const player of players) performMap4RoundAction(service, player, code, move);
+  }
+  performMap4RoundAction(service, players[0], code, map4BluePath[3]);
+  const finished = service.leaveRoom(players[0], code).room!;
+  assert.equal(finished.phase, "finished");
+  assert.deepEqual(finished.winners, [players[1].id]);
+  assert.equal(finished.players[0].score, 8);
+  assert.equal(finished.regionCounters.azul1, 1);
+  assert.equal(finished.events.filter((event) => event.region === "azul1").length, 1);
 });
 
 test("keeps the second region reward available for the next completion round", () => {
@@ -275,6 +423,44 @@ test("keeps the second region reward available for the next completion round", (
     room.players.map((player) => player.score),
     [8, 8, 6],
   );
+  const completions = room.events.filter((event) => event.region === "azul1");
+  assert.deepEqual(completions.map((event) => event.points), [8, 8, 6]);
+  assert.match(completions[0].message, /en rondas posteriores quedan hasta 6 puntos/i);
+  assert.match(completions[2].message, /en rondas posteriores quedan hasta 4 puntos/i);
+
+  for (let round = 0; round < 12; round++) {
+    for (const player of players) {
+      performMap4RoundAction(service, player, code, null);
+    }
+  }
+  const afterManyEvents = service.getRoom(players[0], code);
+  assert.deepEqual(
+    afterManyEvents.events.filter((event) => event.region === "azul1").map((event) => event.id),
+    completions.map((event) => event.id),
+  );
+  assert.ok(afterManyEvents.events.filter((event) => event.region === undefined).length <= 30);
+});
+
+test("notifies every later completion, including the third and an exhausted reward", () => {
+  const players = users.slice(0, 4);
+  const { service, code } = createMap4ScoringRoom(players);
+  for (let round = 0; round < 7; round++) {
+    for (const [index, player] of players.entries()) {
+      const moveIndex = round - index;
+      performMap4RoundAction(
+        service,
+        player,
+        code,
+        moveIndex >= 0 && moveIndex < map4BluePath.length ? map4BluePath[moveIndex] : null,
+      );
+    }
+  }
+  const completions = service.getRoom(players[0], code).events.filter(
+    (event) => event.region === "azul1",
+  );
+  assert.deepEqual(completions.map((event) => event.points), [8, 6, 4, 0]);
+  assert.match(completions[2].message, /ya no quedan recompensas para rondas posteriores/i);
+  assert.match(completions[3].message, /0 puntos/);
 });
 
 test("keeps an abandoned player's completed-zone reward permanently claimed", () => {
@@ -517,10 +703,14 @@ test("keeps player boards separate and advances shared dice after every player c
     users[1],
     started,
   );
-  assert.equal(afterSecondMove.round, 2);
-  assert.deepEqual(afterSecondMove.dice, [3, 4]);
+  assert.equal(afterSecondMove.round, 1);
+  assert.equal(afterSecondMove.roundSettled, true);
+  service.sweep(afterSecondMove.nextRoundAt!);
+  const nextRound = service.getRoom(users[0], waiting.code);
+  assert.equal(nextRound.round, 2);
+  assert.deepEqual(nextRound.dice, [3, 4]);
   assert.deepEqual(service.getRoom(users[0], waiting.code).dice, [3, 4]);
-  assert.ok(afterSecondMove.players.every((player) => !player.playedThisRound));
+  assert.ok(nextRound.players.every((player) => !player.playedThisRound));
   assert.notDeepEqual(
     service.getRoom(users[0], waiting.code).board,
     service.getRoom(users[1], waiting.code).board,
@@ -572,7 +762,10 @@ test("validates round ownership, adjacency, duplicate actions and game rules", (
     room.code,
     room.round,
   );
-  assert.equal(afterOtherPlayerSkips.round, room.round + 1);
+  assert.equal(afterOtherPlayerSkips.round, room.round);
+  assert.equal(afterOtherPlayerSkips.roundSettled, true);
+  service.sweep(afterOtherPlayerSkips.nextRoundAt!);
+  assert.equal(service.getRoom(users[0], room.code).round, room.round + 1);
 });
 
 test("a host leaving before start dissolves the room for all invitees", () => {
@@ -639,7 +832,10 @@ test("advances the round when the last player awaiting a move leaves and two pla
   service.skipRound(users[1], waiting.code, playing.round);
   const afterLeave = service.leaveRoom(users[2], waiting.code).room!;
   assert.equal(afterLeave.phase, "playing");
-  assert.equal(afterLeave.round, playing.round + 1);
+  assert.equal(afterLeave.round, playing.round);
+  assert.equal(afterLeave.roundSettled, true);
+  service.sweep(afterLeave.nextRoundAt!);
+  assert.equal(service.getRoom(users[0], waiting.code).round, playing.round + 1);
   assert.deepEqual(afterLeave.winners, []);
 });
 

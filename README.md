@@ -113,7 +113,15 @@ con los miembros autenticados de la sala.
 Las recompensas de cada zona se asignan por ronda de finalización: quienes la
 completan en la misma ronda comparten el mismo premio, y el siguiente premio
 queda para la siguiente ronda en que alguien la complete. Los premios no se
-liberan si un jugador abandona la partida.
+liberan si un jugador abandona la partida. El tablero cambia al confirmar una
+jugada, pero los puntos, contadores y avisos se actualizan juntos cuando todos
+terminan la ronda. Una zona confirmada también se liquida si su jugador sale
+antes del cierre. Tras una breve pausa se inicia automáticamente la siguiente
+ronda; si solo queda un jugador, gana inmediatamente.
+Cada finalización liquidada genera un aviso con el jugador, la zona, los puntos obtenidos
+y la recompensa disponible en rondas posteriores. Los eventos de finalización
+se conservan mientras exista la sala para que los jugadores reconectados puedan
+recuperar los avisos; las demás entradas de actividad siguen limitadas.
 Si nadie puede usar los dados de una ronda, se espera brevemente y se inicia
 otra tirada mientras exista alguna jugada posible con otra combinación.
 
